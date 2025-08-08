@@ -1,0 +1,58 @@
+# Core ML and Data Science
+pandas==2.0.3
+numpy==1.24.3
+scikit-learn==1.3.0
+xgboost==1.7.6
+scipy==1.11.1
+
+# Data Visualization
+matplotlib==3.7.2
+seaborn==0.12.2
+plotly==5.15.0
+
+# Jupyter and Notebooks
+jupyter==1.0.0
+notebook==7.0.2
+ipywidgets==8.0.7
+
+# MLOps and Experiment Tracking
+mlflow==2.5.0
+dvc==3.1.0
+
+# GCP Libraries
+google-cloud-bigquery==3.11.4
+google-cloud-storage==2.10.0
+google-cloud-aiplatform==1.31.0
+google-cloud-composer==1.9.0
+
+# API and Web Framework
+fastapi==0.101.1
+uvicorn==0.23.2
+streamlit==1.25.0
+pydantic==2.1.1
+
+# Data Processing
+pyarrow==12.0.1
+joblib==1.3.1
+
+# Kubernetes
+kubernetes==27.2.0
+
+# Testing
+pytest==7.4.0
+pytest-cov==4.1.0
+
+# Code Quality
+black==23.7.0
+flake8==6.0.0
+isort==5.12.0
+
+# Utilities
+python-dotenv==1.0.0
+click==8.1.6
+tqdm==4.65.0
+pyyaml==6.0.1
+
+# Database
+sqlalchemy==2.0.19
+psycopg2-binary==2.9.7 

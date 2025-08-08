@@ -1,0 +1,126 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: beer-segmentation-api
+  labels:
+    app: beer-segmentation-api
+    version: v1
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: beer-segmentation-api
+  template:
+    metadata:
+      labels:
+        app: beer-segmentation-api
+        version: v1
+    spec:
+      containers:
+      - name: api
+        image: gcr.io/your-project-id/beer-segmentation-api:latest
+        ports:
+        - containerPort: 8000
+        env:
+        - name: PORT
+          value: "8000"
+        - name: ENVIRONMENT
+          value: "production"
+        - name: LOG_LEVEL
+          value: "INFO"
+        - name: GOOGLE_APPLICATION_CREDENTIALS
+          value: "/var/secrets/google/credentials.json"
+        - name: PROJECT_ID
+          value: "your-gcp-project-id"
+        - name: MODEL_BUCKET
+          value: "your-beer-segmentation-bucket"
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+        volumeMounts:
+        - name: google-credentials
+          mountPath: /var/secrets/google
+          readOnly: true
+        - name: model-storage
+          mountPath: /app/models
+          readOnly: true
+      volumes:
+      - name: google-credentials
+        secret:
+          secretName: gcp-service-account
+      - name: model-storage
+        persistentVolumeClaim:
+          claimName: model-storage-pvc
+      imagePullSecrets:
+      - name: gcr-json-key
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: beer-segmentation-service
+  labels:
+    app: beer-segmentation-api
+spec:
+  type: LoadBalancer
+  ports:
+  - port: 80
+    targetPort: 8000
+    protocol: TCP
+    name: http
+  selector:
+    app: beer-segmentation-api
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-storage-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: standard
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: beer-segmentation-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: beer-segmentation-api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80 

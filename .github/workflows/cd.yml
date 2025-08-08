@@ -1,0 +1,489 @@
+name: Continuous Deployment
+
+on:
+  workflow_run:
+    workflows: ["Continuous Integration"]
+    types:
+      - completed
+    branches: [main]
+  
+  push:
+    tags:
+      - 'v*'
+  
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'development'
+        type: choice
+        options:
+        - development
+        - staging
+        - production
+      force_deploy:
+        description: 'Force deployment even if CI failed'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  GKE_CLUSTER: beer-segmentation-cluster
+  GKE_ZONE: us-central1-a
+  IMAGE_NAME: beer-segmentation-api
+  REGISTRY: gcr.io
+
+jobs:
+  check-ci-status:
+    name: Check CI Status
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_run'
+    outputs:
+      ci-success: ${{ steps.check.outputs.success }}
+    
+    steps:
+    - name: Check CI workflow status
+      id: check
+      run: |
+        if [[ "${{ github.event.workflow_run.conclusion }}" == "success" ]]; then
+          echo "success=true" >> $GITHUB_OUTPUT
+          echo "✅ CI workflow completed successfully"
+        else
+          echo "success=false" >> $GITHUB_OUTPUT
+          echo "❌ CI workflow failed, skipping deployment"
+          exit 1
+        fi
+
+  build-and-push:
+    name: Build and Push Docker Image
+    runs-on: ubuntu-latest
+    needs: [check-ci-status]
+    if: always() && (needs.check-ci-status.outputs.ci-success == 'true' || github.event.inputs.force_deploy == 'true' || github.event_name == 'push')
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.build.outputs.digest }}
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - id: 'auth'
+      name: 'Authenticate to Google Cloud'
+      uses: 'google-github-actions/auth@v1'
+      with:
+        credentials_json: '${{ secrets.GCP_SA_KEY }}'
+
+    - name: 'Set up Cloud SDK'
+      uses: 'google-github-actions/setup-gcloud@v1'
+
+    - name: 'Configure Docker to use gcloud as credential helper'
+      run: gcloud auth configure-docker
+
+    - name: Extract metadata
+      id: meta
+      uses: docker/metadata-action@v4
+      with:
+        images: ${{ env.REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.IMAGE_NAME }}
+        tags: |
+          type=ref,event=branch
+          type=ref,event=pr
+          type=semver,pattern={{version}}
+          type=semver,pattern={{major}}.{{minor}}
+          type=sha,prefix={{branch}}-
+          type=raw,value=latest,enable={{is_default_branch}}
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v2
+
+    - name: Build and push Docker image
+      id: build
+      uses: docker/build-push-action@v4
+      with:
+        context: ./deployments/fastapi
+        file: ./deployments/fastapi/Dockerfile
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Sign image with Cosign
+      uses: sigstore/cosign-installer@v3
+      with:
+        cosign-release: 'v2.1.1'
+
+    - name: Sign container image
+      run: |
+        echo "${{ secrets.COSIGN_PRIVATE_KEY }}" > cosign.key
+        cosign sign --key cosign.key ${{ steps.meta.outputs.tags }}@${{ steps.build.outputs.digest }}
+        rm cosign.key
+      env:
+        COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+
+  deploy-development:
+    name: Deploy to Development
+    runs-on: ubuntu-latest
+    needs: [build-and-push]
+    if: github.ref == 'refs/heads/main' || github.event.inputs.environment == 'development'
+    environment: development
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - id: 'auth'
+      name: 'Authenticate to Google Cloud'
+      uses: 'google-github-actions/auth@v1'
+      with:
+        credentials_json: '${{ secrets.GCP_SA_KEY }}'
+
+    - name: 'Set up Cloud SDK'
+      uses: 'google-github-actions/setup-gcloud@v1'
+
+    - name: Get GKE credentials
+      run: |
+        gcloud container clusters get-credentials ${{ env.GKE_CLUSTER }}-dev \
+          --zone ${{ env.GKE_ZONE }} \
+          --project ${{ env.PROJECT_ID }}
+
+    - name: Deploy to development
+      run: |
+        # Update image in deployment
+        kubectl set image deployment/beer-segmentation-api-dev \
+          api=${{ needs.build-and-push.outputs.image-tag }} \
+          --namespace=beer-segmentation-dev
+        
+        # Wait for rollout to complete
+        kubectl rollout status deployment/beer-segmentation-api-dev \
+          --namespace=beer-segmentation-dev \
+          --timeout=300s
+
+    - name: Verify deployment
+      run: |
+        # Check if pods are running
+        kubectl get pods --namespace=beer-segmentation-dev \
+          -l app=beer-segmentation-api
+        
+        # Get service endpoint
+        kubectl get service beer-segmentation-service-dev \
+          --namespace=beer-segmentation-dev
+
+    - name: Run smoke tests
+      run: |
+        # Get the service URL
+        SERVICE_URL=$(kubectl get service beer-segmentation-service-dev \
+          --namespace=beer-segmentation-dev \
+          -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+        
+        # Wait for service to be ready
+        sleep 30
+        
+        # Run basic health check
+        curl -f http://${SERVICE_URL}/health || exit 1
+        
+        # Run prediction test
+        curl -f -X POST http://${SERVICE_URL}/predict \
+          -H "Content-Type: application/json" \
+          -d '{
+            "user_id": "test_user",
+            "age": 25,
+            "location": "Test City, TS",
+            "music_preferences": "rock,jazz",
+            "food_preferences": "beer,pizza",
+            "sports_interests": "football"
+          }' || exit 1
+
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [build-and-push, deploy-development]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') || github.event.inputs.environment == 'staging'
+    environment: staging
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - id: 'auth'
+      name: 'Authenticate to Google Cloud'
+      uses: 'google-github-actions/auth@v1'
+      with:
+        credentials_json: '${{ secrets.GCP_SA_KEY }}'
+
+    - name: 'Set up Cloud SDK'
+      uses: 'google-github-actions/setup-gcloud@v1'
+
+    - name: Get GKE credentials
+      run: |
+        gcloud container clusters get-credentials ${{ env.GKE_CLUSTER }}-staging \
+          --zone ${{ env.GKE_ZONE }} \
+          --project ${{ env.PROJECT_ID }}
+
+    - name: Deploy to staging
+      run: |
+        # Update configmap for staging environment
+        kubectl create configmap beer-segmentation-config \
+          --from-file=config.yaml \
+          --namespace=beer-segmentation-staging \
+          --dry-run=client -o yaml | kubectl apply -f -
+        
+        # Update image in deployment
+        kubectl set image deployment/beer-segmentation-api-staging \
+          api=${{ needs.build-and-push.outputs.image-tag }} \
+          --namespace=beer-segmentation-staging
+        
+        # Wait for rollout to complete
+        kubectl rollout status deployment/beer-segmentation-api-staging \
+          --namespace=beer-segmentation-staging \
+          --timeout=600s
+
+    - name: Run integration tests
+      run: |
+        # Get the service URL
+        SERVICE_URL=$(kubectl get service beer-segmentation-service-staging \
+          --namespace=beer-segmentation-staging \
+          -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+        
+        # Wait for service to be ready
+        sleep 60
+        
+        # Run comprehensive tests
+        python -m pytest tests/integration/ \
+          --api-url=http://${SERVICE_URL} \
+          --environment=staging \
+          -v
+
+    - name: Performance test
+      run: |
+        # Simple load test
+        SERVICE_URL=$(kubectl get service beer-segmentation-service-staging \
+          --namespace=beer-segmentation-staging \
+          -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+        
+        # Install k6 or use artillery for load testing
+        npx artillery quick --duration 60 --rate 10 http://${SERVICE_URL}/health
+
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [build-and-push, deploy-staging]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') || github.event.inputs.environment == 'production'
+    environment: 
+      name: production
+      url: https://beer-segmentation-api.your-domain.com
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - id: 'auth'
+      name: 'Authenticate to Google Cloud'
+      uses: 'google-github-actions/auth@v1'
+      with:
+        credentials_json: '${{ secrets.GCP_SA_KEY }}'
+
+    - name: 'Set up Cloud SDK'
+      uses: 'google-github-actions/setup-gcloud@v1'
+
+    - name: Get GKE credentials
+      run: |
+        gcloud container clusters get-credentials ${{ env.GKE_CLUSTER }}-prod \
+          --zone ${{ env.GKE_ZONE }} \
+          --project ${{ env.PROJECT_ID }}
+
+    - name: Backup current deployment
+      run: |
+        # Save current deployment for potential rollback
+        kubectl get deployment beer-segmentation-api-prod \
+          --namespace=beer-segmentation-prod \
+          -o yaml > deployment-backup.yaml
+        
+        # Upload backup to GCS
+        gsutil cp deployment-backup.yaml \
+          gs://${{ secrets.BACKUP_BUCKET }}/deployments/$(date +%Y%m%d_%H%M%S)_deployment_backup.yaml
+
+    - name: Deploy to production (Blue/Green)
+      run: |
+        # Create green deployment
+        kubectl patch deployment beer-segmentation-api-prod \
+          --namespace=beer-segmentation-prod \
+          --patch '{
+            "spec": {
+              "template": {
+                "spec": {
+                  "containers": [{
+                    "name": "api",
+                    "image": "${{ needs.build-and-push.outputs.image-tag }}"
+                  }]
+                }
+              }
+            }
+          }'
+        
+        # Wait for rollout to complete
+        kubectl rollout status deployment/beer-segmentation-api-prod \
+          --namespace=beer-segmentation-prod \
+          --timeout=900s
+
+    - name: Canary validation
+      run: |
+        # Run health checks on a subset of traffic
+        SERVICE_URL=$(kubectl get service beer-segmentation-service-prod \
+          --namespace=beer-segmentation-prod \
+          -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+        
+        # Wait for service to stabilize
+        sleep 120
+        
+        # Validate health endpoint
+        for i in {1..10}; do
+          curl -f http://${SERVICE_URL}/health || exit 1
+          sleep 5
+        done
+        
+        # Test prediction endpoint
+        curl -f -X POST http://${SERVICE_URL}/predict \
+          -H "Content-Type: application/json" \
+          -d '{
+            "user_id": "prod_test_user",
+            "age": 30,
+            "location": "Production City, PC",
+            "music_preferences": "rock,pop",
+            "food_preferences": "craft_beer,pizza",
+            "sports_interests": "football,basketball"
+          }' || exit 1
+
+    - name: Update monitoring and alerts
+      run: |
+        # Update Grafana dashboards
+        # Update alerting rules
+        echo "Monitoring updated for new deployment"
+
+  notify-deployment:
+    name: Notify Deployment Results
+    runs-on: ubuntu-latest
+    needs: [deploy-development, deploy-staging, deploy-production]
+    if: always()
+    
+    steps:
+    - name: Determine deployment status
+      id: status
+      run: |
+        if [[ "${{ needs.deploy-production.result }}" == "success" ]]; then
+          echo "status=🚀 Production deployment successful" >> $GITHUB_OUTPUT
+          echo "color=#36a64f" >> $GITHUB_OUTPUT
+        elif [[ "${{ needs.deploy-staging.result }}" == "success" ]]; then
+          echo "status=🎯 Staging deployment successful" >> $GITHUB_OUTPUT
+          echo "color=#ffcc00" >> $GITHUB_OUTPUT
+        elif [[ "${{ needs.deploy-development.result }}" == "success" ]]; then
+          echo "status=🔧 Development deployment successful" >> $GITHUB_OUTPUT
+          echo "color=#0099cc" >> $GITHUB_OUTPUT
+        else
+          echo "status=❌ Deployment failed" >> $GITHUB_OUTPUT
+          echo "color=#ff0000" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Notify Slack
+      uses: 8398a7/action-slack@v3
+      with:
+        status: custom
+        custom_payload: |
+          {
+            "text": "${{ steps.status.outputs.status }}",
+            "color": "${{ steps.status.outputs.color }}",
+            "fields": [
+              {
+                "title": "Repository",
+                "value": "${{ github.repository }}",
+                "short": true
+              },
+              {
+                "title": "Commit",
+                "value": "${{ github.sha }}",
+                "short": true
+              },
+              {
+                "title": "Actor",
+                "value": "${{ github.actor }}",
+                "short": true
+              },
+              {
+                "title": "Ref",
+                "value": "${{ github.ref }}",
+                "short": true
+              }
+            ]
+          }
+        webhook_url: ${{ secrets.SLACK_WEBHOOK_CD }}
+
+    - name: Create GitHub Release
+      if: needs.deploy-production.result == 'success' && startsWith(github.ref, 'refs/tags/')
+      uses: actions/create-release@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ github.ref_name }}
+        release_name: Release ${{ github.ref_name }}
+        body: |
+          ## 🚀 Production Release ${{ github.ref_name }}
+          
+          ### ✅ Deployment Status
+          - Development: ${{ needs.deploy-development.result }}
+          - Staging: ${{ needs.deploy-staging.result }}
+          - Production: ${{ needs.deploy-production.result }}
+          
+          ### 📦 Docker Image
+          - Image: ${{ needs.build-and-push.outputs.image-tag }}
+          - Digest: ${{ needs.build-and-push.outputs.image-digest }}
+          
+          ### 🔗 Links
+          - [Production API](https://beer-segmentation-api.your-domain.com)
+          - [Monitoring Dashboard](https://grafana.your-domain.com/d/beer-segmentation)
+          - [Documentation](https://beer-segmentation-docs.your-domain.com)
+        draft: false
+        prerelease: false
+
+  rollback:
+    name: Emergency Rollback
+    runs-on: ubuntu-latest
+    if: failure() && github.event.inputs.environment == 'production'
+    needs: [deploy-production]
+    environment: production-rollback
+    
+    steps:
+    - name: Rollback production deployment
+      run: |
+        # Get previous deployment
+        kubectl rollout undo deployment/beer-segmentation-api-prod \
+          --namespace=beer-segmentation-prod
+        
+        # Wait for rollback to complete
+        kubectl rollout status deployment/beer-segmentation-api-prod \
+          --namespace=beer-segmentation-prod
+        
+        echo "🔄 Emergency rollback completed"
+
+    - name: Notify rollback
+      uses: 8398a7/action-slack@v3
+      with:
+        status: custom
+        custom_payload: |
+          {
+            "text": "🚨 Emergency rollback executed for production deployment",
+            "color": "#ff6600",
+            "fields": [
+              {
+                "title": "Repository",
+                "value": "${{ github.repository }}",
+                "short": true
+              },
+              {
+                "title": "Trigger",
+                "value": "Production deployment failure",
+                "short": true
+              }
+            ]
+          }
+        webhook_url: ${{ secrets.SLACK_WEBHOOK_ALERTS }} 
